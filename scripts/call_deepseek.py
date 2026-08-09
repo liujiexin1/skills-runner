@@ -1,69 +1,100 @@
-"""Execute a Claude Code skill via DeepSeek API (Anthropic-compatible endpoint)."""
+"""Execute a Claude Code skill via DeepSeek API with yfinance data."""
 
 import argparse
+import json
 import os
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from anthropic import Anthropic
 from ddgs import DDGS
 
+import yfinance as yf
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
-# ── search helpers ──────────────────────────────────────────────
+# ── ticker map per skill ───────────────────────────────────────
 
-def _stock_searches(skill: str, extra: str) -> str:
-    """Run relevant web searches for stock-tracking skills and return formatted results."""
-    now = "August 2026"
-    queries = {
-        "gev-tracker": [
-            f"GE Vernova GEV stock price backlog {now}",
-            f"GE Vernova gas turbine orders AI data center {now}",
-            f"GE Vernova analyst rating price target {now}",
-        ],
-        "sk-hynix-tracker": [
-            f"SK Hynix 000660 stock price ADR Nasdaq listing {now}",
-            f"SK Hynix HBM4 NVIDIA Rubin market share {now}",
-            f"SK Hynix analyst rating price target {now}",
-        ],
-        "sk-hynix-daily-predict": [
-            f"SKHY ADR SK Hynix stock price close",
-            f"SMH SOX semiconductor ETF close",
-            f"Micron MU stock price close",
-            f"KOSPI Samsung 005930 stock price",
-            f"Nasdaq futures NQ=F",
-        ],
-        "ai-power-stocks-tracker": [
-            f"GE Vernova GEV stock price {now}",
-            f"Quanta Services PWR stock price {now}",
-            f"nVent NVT stock price {now}",
-            f"Vertiv VRT stock price liquid cooling {now}",
-        ],
-    }
+TICKERS = {
+    "gev-tracker": ["GEV", "SMEGF", "MHVYF"],
+    "sk-hynix-tracker": ["000660.KS", "SKHY", "005930.KS", "MU", "^KS11"],
+    "sk-hynix-daily-predict": ["SKHY", "000660.KS", "SMH", "MU", "005930.KS", "^IXIC", "BZ=F", "^TNX", "DX-Y.NYB"],
+    "ai-power-stocks-tracker": ["GEV", "PWR", "NVT", "VRT"],
+}
 
-    qs = queries.get(skill, [])
-    if extra:
-        qs.append(extra)
+NEWS_QUERIES = {
+    "gev-tracker": [
+        "GE Vernova GEV backlog gas turbine orders 2026",
+        "GE Vernova analyst rating AI data center 2026",
+    ],
+    "sk-hynix-tracker": [
+        "SK Hynix ADR Nasdaq listing HBM4 2026",
+        "SK Hynix analyst rating NVIDIA Rubin 2026",
+    ],
+    "sk-hynix-daily-predict": [
+        "SK Hynix ADR HBM4 news today",
+        "KOSPI Korea foreign flows semiconductor",
+    ],
+    "ai-power-stocks-tracker": [
+        "GE Vernova PWR Quanta Services NVT VRT data center AI 2026",
+    ],
+}
 
+# ── data gathering ─────────────────────────────────────────────
+
+def _fetch_prices(tickers):
+    """Fetch structured price data via yfinance. Returns formatted string."""
+    lines = []
+    now = datetime.now()
+    for t in tickers:
+        try:
+            tk = yf.Ticker(t)
+            info = tk.info
+            hist = tk.history(period="5d")
+            if info.get("regularMarketPrice") is None:
+                lines.append(f"\n### {t}: no market data")
+                continue
+
+            price = info.get("regularMarketPrice") or info.get("currentPrice", "N/A")
+            prev = info.get("previousClose", "N/A")
+            change = ((price - prev) / prev * 100) if isinstance(price, (int, float)) and isinstance(prev, (int, float)) and prev else 0
+
+            lines.append(f"\n### {t} ({info.get('shortName', '')})")
+            lines.append(f"  Price: {price}  |  Prev Close: {prev}  |  Change: {change:+.2f}%")
+            lines.append(f"  Market Cap: {info.get('marketCap', 'N/A')}  |  P/E: {info.get('forwardPE', 'N/A')}")
+            lines.append(f"  52W High: {info.get('fiftyTwoWeekHigh', 'N/A')}  |  52W Low: {info.get('fiftyTwoWeekLow', 'N/A')}")
+            lines.append(f"  YTD Return: {info.get('ytdReturn', 'N/A')}")
+
+            if not hist.empty:
+                closes = hist["Close"].tolist()
+                if len(closes) >= 2:
+                    p5d = (closes[-1] - closes[0]) / closes[0] * 100
+                    lines.append(f"  Last 5 days close: {[round(c, 2) for c in closes]}  (5d change: {p5d:+.2f}%)")
+        except Exception as e:
+            lines.append(f"\n### {t}: error - {e}")
+    return "\n".join(lines)
+
+
+def _fetch_news(skill):
+    """Search recent news via DuckDuckGo. Returns formatted string."""
+    queries = NEWS_QUERIES.get(skill, [])
     out = []
     with DDGS() as ddgs:
-        for q in qs:
+        for q in queries:
             try:
-                results = list(ddgs.text(q, max_results=4))
-                out.append(f"\n### Search: {q}")
+                results = list(ddgs.text(q, max_results=5))
+                out.append(f"\n### News: {q}")
                 for r in results:
                     out.append(f"- {r['title']}: {r['body']}  ({r['href']})")
             except Exception:
                 pass
-
     return "\n".join(out)
 
 
-# ── main ────────────────────────────────────────────────────────
+# ── main ───────────────────────────────────────────────────────
 
 def main():
-    # Fix Unicode output on Windows
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -79,41 +110,51 @@ def main():
 
     skill_prompt = skill_file.read_text(encoding="utf-8")
 
-    # Run web searches for stock skills
-    search_results = ""
-    if args.skill in (
-        "gev-tracker", "sk-hynix-tracker", "sk-hynix-daily-predict",
-        "ai-power-stocks-tracker"
-    ):
-        print("[*] Running web searches...")
-        search_results = _stock_searches(args.skill, args.extra)
-        print("[*] Searches complete.\n")
+    # ── Gather data ──
+    tickers = TICKERS.get(args.skill, [])
+    price_data = ""
+    if tickers:
+        print(f"[*] Fetching prices for: {', '.join(tickers)}")
+        price_data = _fetch_prices(tickers)
+        print("[*] Prices fetched.\n")
 
-    # Build system prompt
+    news = ""
+    if args.skill in NEWS_QUERIES:
+        print("[*] Fetching news...")
+        news = _fetch_news(args.skill)
+        print("[*] News fetched.\n")
+
+    # ── Build prompt ──
+    now = datetime.now().strftime("%Y-%m-%d %H:%M UTC")
     system = f"""You are a professional financial analyst executing a skill workflow.
+
+Current time: {now}
 
 ## Skill Instructions
 {skill_prompt}
 
-## IMPORTANT - Execution Environment
+## IMPORTANT
 - You are running in GitHub Actions (headless, no file system).
-- You CANNOT save files, write to desktop, or execute bash commands.
 - Generate the full analysis report DIRECTLY in your response.
-- Use the real-time search results provided below.
+- DO NOT use placeholder or demo data. Use the REAL data provided below.
+- If data is missing for a required field, mark it as "N/A" and explain why.
 - Keep your response under 8000 words."""
 
-    if search_results:
-        system += f"\n\n## Real-Time Search Results\n{search_results}"
+    if price_data:
+        system += f"\n\n## Real-Time Stock Price Data (yfinance)\n{price_data}"
+
+    if news:
+        system += f"\n\n## Latest News (DuckDuckGo)\n{news}"
 
     if args.extra:
         system += f"\n\n## Additional User Request\n{args.extra}"
 
-    system += "\n\nNow execute the skill workflow and produce the report."
+    system += "\n\nNow execute the skill workflow using the REAL data above. Produce the full report."
 
-    # Call DeepSeek API
+    # ── Call DeepSeek ──
     api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key:
-        print("ERROR: DEEPSEEK_API_KEY environment variable not set")
+        print("ERROR: DEEPSEEK_API_KEY not set")
         sys.exit(1)
 
     client = Anthropic(
@@ -123,7 +164,6 @@ def main():
 
     print("=" * 70)
     print(f"  Skill: {args.skill}")
-    print(f"  Model: deepseek-v4-pro")
     print("=" * 70)
     print()
 
@@ -133,7 +173,7 @@ def main():
         system=system,
         messages=[{
             "role": "user",
-            "content": "Execute the skill workflow now. Use the search results provided. Produce the full analysis report."
+            "content": "Execute the skill workflow now using the real stock data provided. Produce the full analysis report with actual numbers."
         }],
     )
 
